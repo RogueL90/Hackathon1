@@ -1,0 +1,137 @@
+// Workplace Climate Review Platform — Prisma schema
+//
+// Anonymity architecture (see plan.md 5.1):
+// - `User` / `VerificationToken` store identity/verification state.
+// - `Review` has NO foreign key to `User`. Submission requires a short-lived,
+//   signed "submission ticket" (see src/utils/jwt.ts) that proves verification
+//   at submit time without persisting who-submitted-what anywhere.
+// - This means even a full DB dump can't deanonymize a review's author.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id            String   @id @default(uuid())
+  emailHash     String   @unique // salted hash of work email; raw email never stored
+  emailDomain   String // e.g. "acme.com" — used only to infer company, not identity
+  verified      Boolean  @default(false)
+  createdAt     DateTime @default(now())
+
+  verificationTokens VerificationToken[]
+
+  @@index([emailDomain])
+}
+
+model VerificationToken {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash String   @unique // hash of the emailed token, never store raw token
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+}
+
+model Company {
+  id         String       @id @default(uuid())
+  name       String       @unique
+  industry   String
+  size       String // e.g. "1-50", "51-200", "201-1000", "1000+"
+  domains    String // comma-separated list of accepted email domains for verification
+  createdAt  DateTime     @default(now())
+
+  departments Department[]
+  reviews     Review[]
+}
+
+model Department {
+  id             String   @id @default(uuid())
+  companyId      String
+  company        Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  name           String // controlled vocabulary, see CONTROLLED_DEPARTMENTS
+  sizeEstimate   Int? // rough headcount estimate, drives "small team" identifiability warning
+  createdAt      DateTime @default(now())
+
+  reviews Review[]
+
+  @@unique([companyId, name])
+}
+
+model CategoryTag {
+  id          String   @id @default(uuid())
+  key         String   @unique // e.g. "talked_over"
+  label       String // e.g. "Talked over / interrupted"
+  isFreeText  Boolean  @default(false) // true only for "Other"
+
+  reviews ReviewCategory[]
+}
+
+// SQLite has no native enum support, so ReviewStatus is a plain String
+// constrained in application code (see src/types/reviewStatus.ts) to one of:
+// PENDING_MODERATION | APPROVED_DELAYED | PUBLISHED | REJECTED | SCOPE_FLAGGED
+
+model Review {
+  id              String       @id @default(uuid())
+  companyId       String
+  company         Company      @relation(fields: [companyId], references: [id])
+  departmentId    String
+  department      Department   @relation(fields: [departmentId], references: [id])
+  text            String
+  rating          Int? // 1-5, optional
+  status          String       @default("PENDING_MODERATION")
+  verifiedFlag    Boolean      @default(false) // was submitter's employment verified at submit time
+  screenFlags     String? // JSON-encoded array of auto-screen findings, for moderator context
+  acknowledgedSmallTeam Boolean @default(false)
+  acknowledgedScope     Boolean @default(false)
+
+  createdAt   DateTime  @default(now()) // when submitted (kept coarse; see publishAt for anti-timing-attack delay)
+  publishAt   DateTime? // randomized 1-72h after approval; review becomes visible only after this
+  publishedAt DateTime?
+
+  categories ReviewCategory[]
+  moderationLogs ModerationLog[]
+
+  @@index([companyId, departmentId, status])
+  @@index([status, publishAt])
+}
+
+model ReviewCategory {
+  reviewId String
+  review   Review      @relation(fields: [reviewId], references: [id], onDelete: Cascade)
+  tagId    String
+  tag      CategoryTag @relation(fields: [tagId], references: [id])
+  freeText String? // only populated when tag.isFreeText, and still screened
+
+  @@id([reviewId, tagId])
+}
+
+model ModerationLog {
+  id         String   @id @default(uuid())
+  reviewId   String
+  review     Review   @relation(fields: [reviewId], references: [id], onDelete: Cascade)
+  action     String // "approved" | "rejected" | "flagged_scope" | "auto_rejected"
+  reason     String?
+  moderator  String? // moderator identifier; "system" for automated actions
+  createdAt  DateTime @default(now())
+
+  @@index([reviewId])
+}
+
+// Coarse, non-identifying rate limiting: counts submissions per company per
+// day so we can prevent review-bombing without tying counts to a user.
+model SubmissionCounter {
+  id        String   @id @default(uuid())
+  companyId String
+  dateKey   String // "YYYY-MM-DD"
+  count     Int      @default(0)
+
+  @@unique([companyId, dateKey])
+}
